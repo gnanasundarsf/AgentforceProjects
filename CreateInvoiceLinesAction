@@ -1,0 +1,269 @@
+public with sharing class CreateInvoiceLinesAction {
+
+    public class Input {
+        @InvocableVariable(required=true)  public Id InvoiceId;
+        @InvocableVariable public Boolean ProcessAllFiles;
+        @InvocableVariable public Boolean ReplaceExisting;
+        @InvocableVariable public Integer MaxFiles;
+    }
+
+    public class Output {
+        @InvocableVariable public String  Status;
+        @InvocableVariable public Integer CreatedCount;
+        public Output() {}
+        public Output(String status, Integer createdCount) {
+            this.Status       = status;
+            this.CreatedCount = createdCount;
+        }
+    }
+
+    @InvocableMethod(label='Create Invoice Line Items from Attached Files')
+    public static List<Output> run(List<Input> reqs) {
+        List<Output> outs = new List<Output>();
+        for (Input r : reqs) {
+            try {
+                if (r.InvoiceId == null) {
+                    throw new InvoiceLinesMvpService.AppHandledException('No current record context was provided to the action.');
+                }
+                Boolean all  = (r.ProcessAllFiles == null) ? true  : r.ProcessAllFiles;
+                Boolean repl = (r.ReplaceExisting == null) ? true  : r.ReplaceExisting;
+                Integer maxN = (r.MaxFiles == null)       ? 10     : r.MaxFiles;
+
+                Integer created = all
+                    ? InvoiceLinesMvpService.createLinesFromAllFiles(r.InvoiceId, repl, maxN)
+                    : InvoiceLinesMvpService.createLinesFromLatestFile(r.InvoiceId, repl);
+
+                outs.add(new Output('OK', created));
+            } catch (InvoiceLinesMvpService.AppHandledException hex) {
+                // Return a friendly error in Status so Agentforce can show it
+                outs.add(new Output('ERROR: ' + hex.getMessage(), 0));
+            } catch (Exception ex) {
+                outs.add(new Output('ERROR: ' + ex.getMessage(), 0));
+            }
+        }
+        return outs;
+    }
+}
+
+
+
+
+public with sharing class InvoiceLinesMvpService {
+
+    // Use a custom handled exception that works in any context
+    public class AppHandledException extends Exception {}
+
+    // ===== JSON mapping (ONLY line items) =====
+    public class ParseResult { public List<LineItem> line_items; }
+    public class LineItem {
+        public String  name;
+        public Decimal unit_price;
+        public Decimal quantity;
+        public Decimal tax_percent;
+        public Decimal amount;
+        public String  hsn_sac;
+    }
+
+    public static List<Id> getEligibleContentDocuments(
+        Id invoiceId,
+        Set<String> allowedTypes,
+        Integer maxFiles
+    ) {
+        try {
+            Set<Id> linkedDocIds = new Set<Id>();
+            for (ContentDocumentLink cdl : [
+                SELECT ContentDocumentId
+                FROM ContentDocumentLink
+                WHERE LinkedEntityId = :invoiceId
+            ]) {
+                linkedDocIds.add(cdl.ContentDocumentId);
+            }
+            if (linkedDocIds.isEmpty()) return new List<Id>();
+
+            List<ContentVersion> latest = [
+                SELECT ContentDocumentId, FileType, Title, SystemModstamp
+                FROM ContentVersion
+                WHERE IsLatest = true
+                  AND ContentDocumentId IN :linkedDocIds
+                ORDER BY SystemModstamp DESC
+                LIMIT :Math.max(1, maxFiles)
+            ];
+
+            List<Id> docIds = new List<Id>();
+            for (ContentVersion cv : latest) {
+                if (allowedTypes == null || allowedTypes.isEmpty() || allowedTypes.contains(cv.FileType)) {
+                    docIds.add(cv.ContentDocumentId);
+                }
+            }
+            return docIds;
+        } catch (Exception e) {
+            System.debug('getEligibleContentDocuments failed: ' + e.getMessage());
+            throw new AppHandledException('Failed to read eligible files: ' + e.getMessage());
+        }
+    }
+
+    // Call the Flex prompt (single file) → ParseResult
+    public static ParseResult callPrompt(Id contentDocumentId, String promptDevName) {
+        try {
+            Map<String, ConnectApi.WrappedValue> params = new Map<String, ConnectApi.WrappedValue>();
+
+            // File input → map with 'id' => ContentDocumentId (REQUIRED for sobject://ContentDocument)
+            Map<String, String> fileRef = new Map<String, String>{ 'id' => String.valueOf(contentDocumentId) };
+            ConnectApi.WrappedValue fileWV = new ConnectApi.WrappedValue(); fileWV.value = fileRef;
+            params.put('Input:File', fileWV);
+
+            ConnectApi.WrappedValue taskWV = new ConnectApi.WrappedValue();
+            taskWV.value = 'Extract ONLY the line items as per schema; ignore header fields.';
+            params.put('Input:task', taskWV);
+
+            ConnectApi.WrappedValue fmtWV = new ConnectApi.WrappedValue();
+            fmtWV.value = 'JSON';
+            params.put('Input:desiredFormat', fmtWV);
+
+            ConnectApi.WrappedValue ctxWV = new ConnectApi.WrappedValue();
+            ctxWV.value = 'Quantities may be decimal; if per-line tax is missing, return null for tax_percent.';
+            params.put('Input:optionalContext', ctxWV);
+
+            ConnectApi.EinsteinPromptTemplateGenerationsInput req = new ConnectApi.EinsteinPromptTemplateGenerationsInput();
+            req.inputParams = params;
+            req.isPreview = false;
+            req.additionalConfig = new ConnectApi.EinsteinLlmAdditionalConfigInput();
+            req.additionalConfig.numGenerations = 1;
+
+            ConnectApi.EinsteinPromptTemplateGenerationsRepresentation resp =
+                ConnectApi.EinsteinLLM.generateMessagesForPromptTemplate(promptDevName, req);
+
+            String content;
+            if (resp != null && resp.generations != null && !resp.generations.isEmpty()) {
+                ConnectApi.EinsteinLlmGenerationItemOutput firstGen = resp.generations[0];
+                content = firstGen != null ? firstGen.text : null;
+            }
+
+            if (String.isBlank(content)) {
+    throw new AppHandledException('Empty response from model.');
+}
+
+// NEW: robust parsing (handles NBSP/code fences/prefaces)
+try {
+    return parseWithCleanup(content);
+} catch (Exception ex) {
+    // Keep the error short; full raw/cleaned text is in debug logs above
+    throw new AppHandledException('Failed to parse model JSON: ' + ex.getMessage());
+}
+
+        } catch (AppHandledException ahx) {
+            throw ahx; // bubble handled error
+        } catch (ConnectApi.ConnectApiException capi) {
+            throw new AppHandledException('Prompt call failed: ' + capi.getMessage());
+        } catch (Exception e) {
+            throw new AppHandledException('Unexpected error calling prompt: ' + e.getMessage());
+        }
+    }
+
+    // Insert child rows ONLY (no parent updates)
+    public static List<Id> insertLines(Id invoiceId, ParseResult pr) {
+        try {
+            if (pr == null || pr.line_items == null || pr.line_items.isEmpty()) {
+                throw new AppHandledException('No line items found in the parsed output.');
+            }
+            List<InvoiceLineItem__c> rows = new List<InvoiceLineItem__c>();
+            for (LineItem li : pr.line_items) {
+                rows.add(new InvoiceLineItem__c(
+                    name= li.name,
+                    Invoice__c    = invoiceId,
+                    ItemName__c   = li.name,
+                    UnitPrice__c  = li.unit_price,
+                    Quantity__c   = li.quantity,
+                    TaxPercent__c = li.tax_percent,
+                    Amount__c     = li.amount,
+                    HSNCode__c    = li.hsn_sac
+                ));
+            }
+            insert rows;
+            return new List<Id>(new Map<Id, InvoiceLineItem__c>(rows).keySet());
+        } catch (DmlException dmx) {
+            throw new AppHandledException('Insert failed: ' + dmx.getMessage());
+        } catch (Exception e) {
+            throw new AppHandledException('Unexpected insert failure: ' + e.getMessage());
+        }
+    }
+
+    public static Integer createLinesFromAllFiles(Id invoiceId, Boolean replaceExisting, Integer maxFiles) {
+        try {
+            if (replaceExisting == true) {
+                delete [SELECT Id FROM InvoiceLineItem__c WHERE Invoice__c = :invoiceId];
+            }
+            Set<String> types = new Set<String>{ 'PDF', 'JPG', 'JPEG', 'PNG' };
+            List<Id> docs = getEligibleContentDocuments(invoiceId, types, maxFiles == null ? 10 : maxFiles);
+
+            Integer created = 0;
+            for (Id docId : docs) {
+                ParseResult pr = callPrompt(docId, 'Invoice_Parse_From_PDF');
+                created += insertLines(invoiceId, pr).size();
+            }
+            return created;
+        } catch (AppHandledException ahx) {
+            throw ahx;
+        } catch (Exception e) {
+            throw new AppHandledException('Unexpected failure (all files): ' + e.getMessage());
+        }
+    }
+
+    public static Integer createLinesFromLatestFile(Id invoiceId, Boolean replaceExisting) {
+        try {
+            if (replaceExisting == true) {
+                delete [SELECT Id FROM InvoiceLineItem__c WHERE Invoice__c = :invoiceId];
+            }
+            List<Id> docs = getEligibleContentDocuments(invoiceId, new Set<String>{ 'PDF', 'JPG', 'JPEG', 'PNG' }, 1);
+            if (docs.isEmpty()) throw new AppHandledException('No eligible file attached to this record.');
+            ParseResult pr = callPrompt(docs[0], 'Invoice_Parse_From_PDF');
+            return insertLines(invoiceId, pr).size();
+        } catch (AppHandledException ahx) {
+            throw ahx;
+        } catch (Exception e) {
+            throw new AppHandledException('Unexpected failure (latest file): ' + e.getMessage());
+        }
+    }
+    
+    
+    // Removes NBSP/zero-width chars, code fences, any pre/post prose,
+// trims to the outermost { ... }, and removes dangling commas.
+private static String normalizeModelJson(String raw) {
+    if (raw == null) return null;
+    String s = raw;
+
+    // Remove BOM, NBSP, zero-width spaces
+    s = s.replaceAll('[\\uFEFF\\u00A0\\u200B\\u200C\\u200D]', '');
+
+    // Strip Markdown code fences like ```json ... ``` or ```
+    s = s.replaceAll('(?is)```\\s*json\\s*', '');
+    s = s.replaceAll('(?is)```', '');
+
+    // Convert smart quotes to plain quotes (defensive)
+    s = s.replaceAll('[\\u201C\\u201D]', '\"');
+
+    // Keep only the outermost JSON object (discard pre/post chatter)
+    Integer first = s.indexOf('{');
+    Integer last  = s.lastIndexOf('}');
+    if (first >= 0 && last > first) s = s.substring(first, last + 1);
+
+    // Remove trailing commas before } or ]
+    s = s.replaceAll(',\\s*([}\\]])', '$1');
+
+    return s.trim();
+}
+
+private static ParseResult parseWithCleanup(String raw) {
+    // Try raw first
+    try {
+        return (ParseResult) JSON.deserialize(raw, ParseResult.class);
+    } catch (Exception ignore) {
+        // Then try cleaned
+        String cleaned = normalizeModelJson(raw);
+        System.debug('RAW model output: ' + raw);
+        System.debug('CLEAN model output: ' + cleaned);
+        return (ParseResult) JSON.deserialize(cleaned, ParseResult.class);
+    }
+}
+
+}
